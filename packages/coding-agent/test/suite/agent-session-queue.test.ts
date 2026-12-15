@@ -2,7 +2,7 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, InputEvent } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHarness, getAssistantTexts, getMessageText, getUserTexts, type Harness } from "./harness.ts";
 
 // Image processing omits images it cannot decode, so the fixture must be a real PNG.
@@ -135,6 +135,21 @@ describe("AgentSession queue characterization", () => {
 			removed: [],
 			delivered: ["start", "selected"],
 		});
+	});
+
+	it("releases exclusive admission when the auth resolver throws", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const { session } = harness;
+		vi.spyOn(session.modelRuntime, "hasConfiguredAuth").mockReturnValueOnce(false);
+		vi.spyOn(session.modelRuntime, "checkAuth").mockRejectedValueOnce(new Error("resolver failed"));
+		const input = session.submitUserMessage("same", { whenBusy: "reject" });
+		expect(await input.result).toEqual({ status: "rejected", reason: "auth" });
+		harness.setResponses([fauxAssistantMessage("ok")]);
+		const next = session.submitUserMessage("same", { whenBusy: "reject" });
+		expect(await next.result).toEqual({ status: "started", text: "same" });
+		await session.waitForIdle();
+		expect(harness.faux.state.callCount).toBe(1);
 	});
 
 	it("rejects missing credentials before tracking a native start", async () => {

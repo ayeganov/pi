@@ -5,6 +5,7 @@ import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@earen
 import { Type } from "typebox";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+	AgentSessionRuntime,
 	type CreateAgentSessionRuntimeFactory,
 	createAgentSessionFromServices,
 	createAgentSessionRuntime,
@@ -156,6 +157,58 @@ describe("AgentSessionRuntime characterization", () => {
 			calls: 0,
 			queued: false,
 			status: "rejected",
+		});
+	});
+
+	it("publishes the replacement queues before reopening intake", async () => {
+		const { runtime } = await createRuntimeForTest(() => {});
+		const queues: string[][] = [];
+		function listen(session: typeof runtime.session) {
+			session.subscribe((event) => {
+				if (event.type === "queue_update") queues.push([...event.followUp]);
+			});
+		}
+		listen(runtime.session);
+		runtime.setRebindSession(async (session) => {
+			listen(session);
+			await session.bindExtensions({});
+		});
+		await runtime.session.followUp("previous session");
+		await runtime.newSession();
+		expect(queues).toEqual([["previous session"], []]);
+	});
+
+	it("keeps retired sessions closed if building a replacement fails", async () => {
+		const { runtime, faux } = await createRuntimeForTest(() => {});
+		const failed = new AgentSessionRuntime(runtime.session, runtime.services, async () => {
+			throw new Error("No replacement");
+		});
+		await expect(failed.newSession()).rejects.toThrow("No replacement");
+		const late = failed.session.submitUserMessage("late", { whenBusy: "steer" });
+		expect(await late.result).toEqual({ status: "rejected", reason: "retired" });
+		expect(faux.state.callCount).toBe(0);
+	});
+
+	it("reports a post-rebind failure to the replacement without reviving its predecessor", async () => {
+		const events: string[] = [];
+		const { runtime } = await createRuntimeForTest((pi) => {
+			pi.on("session_transition", ({ state }) => {
+				events.push(state);
+			});
+		});
+		const old = runtime.session;
+		await expect(
+			runtime.newSession({
+				withSession: async () => {
+					throw new Error("Failed after rebind");
+				},
+			}),
+		).rejects.toThrow("Failed after rebind");
+		expect(events).toEqual(["pending", "failed"]);
+		expect(runtime.session).not.toBe(old);
+		expect(await old.submitUserMessage("late", { whenBusy: "reject" }).result).toEqual({
+			status: "rejected",
+			reason: "retired",
 		});
 	});
 

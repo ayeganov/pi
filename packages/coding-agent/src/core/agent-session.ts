@@ -1238,6 +1238,17 @@ export class AgentSession {
 				this._nestedToolCalls.clear();
 			}
 		}
+		// The agent can take another follow-up without ending the run. Close
+		// its predecessor here, after we know this is not overflow recovery.
+		// Post-run recovery takes _lastAssistantMessage before continuing.
+		if (
+			event.type === "turn_start" &&
+			this._lastAssistantMessage &&
+			!this._lastAssistantMessage.content.some((part) => part.type === "toolCall")
+		) {
+			await this._endResponse("completed");
+		}
+
 		let dispatched: CorrelatedAgentEvent = event;
 		if (event.type === "message_start" && event.message.role === "user") {
 			this._overflowRecoveryAttempted = false;
@@ -1312,17 +1323,6 @@ export class AgentSession {
 		// handlers queued.
 		if (event.type === "turn_end") {
 			this._flushPendingCustomMessages();
-			// A single run may contain several independent follow-ups. Errors, unlike
-			// successful turns, can continue through retry or overflow recovery.
-			const message = event.message;
-			if (
-				message.role === "assistant" &&
-				message.stopReason !== "error" &&
-				message.stopReason !== "aborted" &&
-				!message.content.some((part) => part.type === "toolCall")
-			) {
-				await this._endResponse("completed");
-			}
 		}
 	};
 
@@ -2191,9 +2191,11 @@ export class AgentSession {
 			this._retryAttempt = 0;
 		}
 
-		if (await this._checkCompaction(message)) {
-			return !this._agentRunAbortRequested;
-		}
+		const resume = await this._checkCompaction(message);
+		if (this._agentRunAbortRequested) return false;
+		// Threshold compaction may also resume for a new queued prompt. Only
+		// retrying this same response preserves its contributors.
+		if (resume && this._failedResponse === message) return true;
 
 		// The low-level loop drains both queues before agent_end. Messages queued by
 		// agent_end handlers require a fresh run before pre-settlement handlers fire.
@@ -2248,6 +2250,8 @@ export class AgentSession {
 		if (this._transitionId === transitionId) this._transitionId = undefined;
 		// After teardown, only the replacement has a live extension runner.
 		if (this._lifetime.signal.aborted) return;
+		// The previous runner's last queue snapshot may still contain work.
+		this._emitQueueUpdate();
 		const event: SessionTransitionEvent = { type: "session_transition", transitionId, state };
 		await this._extensionRunner.emit(event);
 		this._emit(event);
@@ -3433,6 +3437,7 @@ export class AgentSession {
 					willRetry: false,
 					fromExtension: false,
 				});
+				await this._endResponse("error", errorMessage);
 				return false;
 			}
 
@@ -3441,6 +3446,9 @@ export class AgentSession {
 			this._omitRecoveryAttempt(assistantMessage);
 			const retry = await this._runAutoCompaction("overflow", willRetry);
 			if (retry) this._failedResponse = assistantMessage;
+			else if (assistantMessage.stopReason === "length" && !this._agentRunAbortRequested) {
+				await this._endResponse("error", "Truncated response could not be recovered.");
+			}
 			return retry;
 		}
 

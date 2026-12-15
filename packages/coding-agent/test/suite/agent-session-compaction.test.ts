@@ -439,6 +439,42 @@ describe("AgentSession compaction characterization", () => {
 		]);
 	});
 
+	it.each(["stop", "error", "length"] as const)(
+		"keeps submission ownership through compact-and-retry ending in %s",
+		async (stopReason) => {
+			const harness = await createHarness({
+				models: [{ id: "faux-1", contextWindow: 1_000_000, maxTokens: 100 }],
+				settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 }, retry: { enabled: false } },
+				extensionFactories: [
+					(pi) => {
+						pi.on("session_before_compact", ({ preparation }) => ({
+							compaction: {
+								summary: "compacted",
+								firstKeptEntryId: preparation.firstKeptEntryId,
+								tokensBefore: preparation.tokensBefore,
+								details: {},
+							},
+						}));
+					},
+				],
+			});
+			harnesses.push(harness);
+			harness.setResponses([
+				() => fauxAssistantMessage("partial", { stopReason: "length", timestamp: Date.now() + 10_000 }),
+				() => fauxAssistantMessage("second", { stopReason, timestamp: Date.now() + 10_000 }),
+			]);
+			const input = harness.session.submitUserMessage("x".repeat(5_000), { whenBusy: "reject" });
+			expect(await input.result).toMatchObject({ status: "started" });
+			await harness.session.waitForIdle();
+			expect(harness.faux.state.callCount).toBe(2);
+			let status = "error";
+			if (stopReason === "stop") status = "completed";
+			expect(harness.eventsOfType("response_end")).toMatchObject([{ inputIds: [input.inputId], status }]);
+			const events = harness.events.map(({ type }) => type);
+			expect(events.indexOf("response_end")).toBeGreaterThan(events.lastIndexOf("message_end"));
+		},
+	);
+
 	it("compacts and resumes after a length stop below the desired output limit", async () => {
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 1000, maxTokens: 100 }],

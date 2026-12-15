@@ -64,7 +64,7 @@ A turn is one assistant response plus any tool calls and tool results produced b
 | Event | Fields | Meaning |
 |---|---|---|
 | `message_start` | `message`, optional `inputId` and `responseId` | Submitted user messages carry correlation metadata. |
-| `response_end` | `responseId`, `inputIds`, `hasUntrackedInput`, `status`, optional `errorMessage` | One `completed`, `error` or `aborted` outcome per response with tracked inputs. Tool continuations and automatic retries retain contributors. A new follow-up after completion has its own response. |
+| `response_end` | `responseId`, `inputIds`, `hasUntrackedInput`, `status`, optional `errorMessage` | One `completed`, `error` or `aborted` outcome per response with tracked inputs. Tool continuations, automatic retries and compact-and-retry recovery retain contributors. A `length` stop alone does not indicate completion. A new follow-up after completion has its own response. |
 | `session_transition` | `transitionId`, `state` | See [replacement lifecycle](extensions.md#session_transition). |
 | `message_update` | `usage`, `assistantMessageEvent` | An assistant message emitted a content-block update. |
 | `message_end` | `message` | A message completed. This is the authoritative final message. |
