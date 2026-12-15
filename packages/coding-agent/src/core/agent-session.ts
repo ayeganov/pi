@@ -2419,7 +2419,7 @@ export class AgentSession {
 				return;
 			}
 			try {
-				await raceWithAbortSignal(this._validateModelAndAuth(signal), signal);
+				await this._validateModelAndAuth(signal);
 			} catch (error) {
 				if (!input) throw error;
 				if (!this.model) this._inputs.finish(input, { status: "rejected", reason: "no_model" });
