@@ -406,6 +406,36 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			// Prompting
 			// =================================================================
 
+			case "submit_input": {
+				if (
+					typeof id !== "string" ||
+					!id ||
+					typeof command.message !== "string" ||
+					!["reject", "steer", "followUp"].includes(command.whenBusy) ||
+					(command.requireExactInput !== undefined && typeof command.requireExactInput !== "boolean")
+				) {
+					return error(
+						id,
+						command.type,
+						"Expected a nonempty id, message, whenBusy and optional boolean requireExactInput",
+					);
+				}
+				const submission = session.submitUserMessage(command.message, command, id);
+				// Let cancellation, UI replies and queue control run while this input waits.
+				void submission.result.then((result) => {
+					output(success(id, "submit_input", result));
+					checkShutdownRequested();
+				});
+				return undefined;
+			}
+
+			case "cancel_input": {
+				if (typeof command.inputId !== "string" || !command.inputId) {
+					return error(id, command.type, "Expected a nonempty inputId");
+				}
+				return success(id, command.type, { status: session.cancelInput(command.inputId) });
+			}
+
 			case "prompt": {
 				// Start prompt handling immediately, but emit the authoritative response only after
 				// prompt preflight succeeds. Queued and immediately handled prompts also count as success.

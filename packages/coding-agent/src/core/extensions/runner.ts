@@ -168,7 +168,7 @@ function isUserBashEventResult(value: unknown): value is UserBashEventResult {
 
 /** The message that starts a run: the before_agent_start event without its prompt fields. */
 export type BeforeAgentStartTrigger =
-	| Pick<BeforeAgentStartUserEvent, "messageType" | "prompt" | "images">
+	| Pick<BeforeAgentStartUserEvent, "messageType" | "prompt" | "images" | "inputId" | "signal">
 	| Pick<BeforeAgentStartCustomEvent, "messageType" | "message">;
 
 /** Combined result from all before_agent_start handlers. */
@@ -433,6 +433,7 @@ export class ExtensionRunner {
 		// Copy actions into the shared runtime (all extension APIs reference this)
 		this.runtime.sendMessage = actions.sendMessage;
 		this.runtime.sendUserMessage = actions.sendUserMessage;
+		this.runtime.submitUserMessage = actions.submitUserMessage;
 		this.runtime.appendEntry = actions.appendEntry;
 		this.runtime.appendUsage = actions.appendUsage;
 		this.runtime.setSessionName = actions.setSessionName;
@@ -1455,6 +1456,7 @@ export class ExtensionRunner {
 
 		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "before_agent_start")) {
 			for (const handler of handlers) {
+				if (trigger.messageType === "user") trigger.signal?.throwIfAborted();
 				try {
 					const event: BeforeAgentStartEvent = {
 						...trigger,
@@ -1540,6 +1542,8 @@ export class ExtensionRunner {
 		images: ImageContent[] | undefined,
 		source: InputSource,
 		streamingBehavior?: "steer" | "followUp",
+		inputId?: string,
+		signal?: AbortSignal,
 	): Promise<InputEventResult> {
 		const ctx = this.createContext();
 		let currentText = text;
@@ -1547,9 +1551,12 @@ export class ExtensionRunner {
 
 		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "input")) {
 			for (const handler of handlers) {
+				signal?.throwIfAborted();
 				try {
 					const event: InputEvent = {
 						type: "input",
+						inputId,
+						signal,
 						text: currentText,
 						images: currentImages,
 						source,

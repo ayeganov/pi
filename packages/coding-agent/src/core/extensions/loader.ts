@@ -184,6 +184,7 @@ export function createExtensionRuntime(): ExtensionRuntime {
 	const runtime: ExtensionRuntime = {
 		sendMessage: notInitialized,
 		sendUserMessage: notInitialized,
+		submitUserMessage: notInitialized,
 		appendEntry: notInitialized,
 		appendUsage: notInitialized,
 		setSessionName: notInitialized,
@@ -407,6 +408,10 @@ function createExtensionAPI(
 			runtime.sendMessage(message, options);
 		},
 
+		submitUserMessage(text, options) {
+			assertActive();
+			return runtime.submitUserMessage(text, options);
+		},
 		sendUserMessage(content, options): void {
 			assertActive();
 			runtime.sendUserMessage(content, options);

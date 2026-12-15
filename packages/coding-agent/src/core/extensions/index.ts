@@ -171,6 +171,7 @@ export type {
 	SessionShutdownEvent,
 	// Events - Session
 	SessionStartEvent,
+	SessionTransitionEvent,
 	SessionTreeEvent,
 	SetActiveToolsHandler,
 	SetLabelHandler,

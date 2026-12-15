@@ -30,6 +30,29 @@ describe("AgentSession retry and event characterization", () => {
 		}
 	});
 
+	it.each(["completed", "error"])("ends one response when steering into a retry that returns %s", async (outcome) => {
+		const harness = await createHarness({ settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 5 } } });
+		harnesses.push(harness);
+		const error = fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" });
+		let last = fauxAssistantMessage("recovered");
+		if (outcome === "error") last = error;
+		harness.setResponses([error, last]);
+		const session = harness.session;
+		const first = session.submitUserMessage("question", { whenBusy: "followUp" });
+		let steerId: string | undefined;
+		session.subscribe((event) => {
+			if (event.type === "auto_retry_start")
+				steerId = session.submitUserMessage("adjust", { whenBusy: "steer" }).inputId;
+		});
+		expect(await first.result).toMatchObject({ status: "started" });
+		await session.waitForIdle();
+		expect(steerId).toBeDefined();
+		expect(harness.eventsOfType("response_end")).toMatchObject([
+			{ inputIds: [first.inputId, steerId], hasUntrackedInput: false, status: outcome },
+		]);
+		expect(harness.faux.state.callCount).toBe(2);
+	});
+
 	it("retries after a transient error and succeeds", async () => {
 		const harness = await createHarness({ settings: { retry: { enabled: true, maxRetries: 3, baseDelayMs: 1 } } });
 		harnesses.push(harness);

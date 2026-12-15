@@ -83,6 +83,9 @@ describe("ExtensionRunner", () => {
 	const extensionActions: ExtensionActions = {
 		sendMessage: () => {},
 		sendUserMessage: () => {},
+		submitUserMessage: () => {
+			throw new Error("Unexpected submission");
+		},
 		appendEntry: () => {},
 		appendUsage: () => {},
 		setSessionName: () => {},

@@ -162,6 +162,13 @@ class PendingMessageQueue {
 		return this.messages.length > 0;
 	}
 
+	remove(message: AgentMessage): boolean {
+		const index = this.messages.indexOf(message);
+		if (index === -1) return false;
+		this.messages.splice(index, 1);
+		return true;
+	}
+
 	snapshot(): readonly AgentMessage[] {
 		return this.messages.slice();
 	}
@@ -316,6 +323,11 @@ export class Agent {
 	/** Queue a message to run only after the agent would otherwise stop. */
 	followUp(message: AgentMessage): void {
 		this.followUpQueue.enqueue(message);
+	}
+
+	/** Returns false once the loop has selected this message, even before message_start. */
+	removeQueuedMessage(message: AgentMessage): boolean {
+		return this.steeringQueue.remove(message) || this.followUpQueue.remove(message);
 	}
 
 	/** Remove all queued steering messages. */

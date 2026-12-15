@@ -137,6 +137,165 @@ describe("AgentSession queue characterization", () => {
 		});
 	});
 
+	it("rejects missing credentials before tracking a native start", async () => {
+		const harness = await createHarness({ withConfiguredAuth: false });
+		harnesses.push(harness);
+		const input = harness.session.submitUserMessage("test", { whenBusy: "reject" });
+		expect(await input.result).toEqual({ status: "rejected", reason: "auth" });
+		expect(harness.eventsOfType("agent_start")).toHaveLength(0);
+	});
+
+	it("tracks transformed submissions by id and rejects exact changes before delivery", async () => {
+		const hooks: (string | undefined)[] = [];
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", (event) => {
+						hooks.push(event.inputId);
+						if (event.text === "handled") return { action: "handled" };
+						return { action: "transform", text: event.text.toLowerCase() };
+					});
+					pi.on("before_agent_start", (event) => {
+						if (event.messageType === "user") hooks.push(event.inputId);
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("ok")]);
+		const session = harness.session;
+		const handled = session.submitUserMessage("handled", { whenBusy: "reject" });
+		expect(await handled.result).toEqual({ status: "handled" });
+		const exact = session.submitUserMessage("YES", { whenBusy: "reject", requireExactInput: true });
+		expect(await exact.result).toEqual({ status: "rejected", reason: "transformed" });
+		const human = session.submitUserMessage("YES", { whenBusy: "followUp" });
+		expect(await human.result).toEqual({ status: "started", text: "yes" });
+		await session.waitForIdle();
+		expect(hooks).toEqual([handled.inputId, exact.inputId, human.inputId, human.inputId]);
+		expect(getUserTexts(harness)).toEqual(["yes"]);
+		expect(harness.eventsOfType("message_start").find((event) => event.message.role === "user")).toMatchObject({
+			inputId: human.inputId,
+		});
+		expect(harness.eventsOfType("response_end")).toMatchObject([{ inputIds: [human.inputId], status: "completed" }]);
+		expect(JSON.stringify(session.messages)).not.toContain(human.inputId);
+	});
+
+	it.each(["input", "before_agent_start"])(
+		"cancels while %s is suspended and keeps exclusive intake closed",
+		async (hook) => {
+			const entered = Promise.withResolvers<AbortSignal | undefined>();
+			const release = Promise.withResolvers<void>();
+			const harness = await createHarness({
+				extensionFactories: [
+					(pi) => {
+						pi.on("input", async (event) => {
+							if (hook !== "input") return;
+							entered.resolve(event.signal);
+							await release.promise;
+						});
+						pi.on("before_agent_start", async (event) => {
+							if (hook !== "before_agent_start" || event.messageType !== "user") return;
+							entered.resolve(event.signal);
+							await release.promise;
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			const session = harness.session;
+			const suspended = session.submitUserMessage("suspended", { whenBusy: "followUp" });
+			const signal = await entered.promise;
+			try {
+				expect(await session.submitUserMessage("exclusive", { whenBusy: "reject" }).result).toEqual({
+					status: "rejected",
+					reason: "busy",
+				});
+				expect(suspended.cancel()).toBe("cancelled");
+				expect(signal?.aborted).toBe(true);
+				expect(await suspended.result).toEqual({ status: "cancelled" });
+				await session.waitForIdle();
+			} finally {
+				release.resolve();
+			}
+			harness.setResponses([fauxAssistantMessage("fresh")]);
+			expect(await session.submitUserMessage("fresh", { whenBusy: "reject" }).result).toEqual({
+				status: "started",
+				text: "fresh",
+			});
+			await session.waitForIdle();
+			expect(getUserTexts(harness)).toEqual(["fresh"]);
+			expect(harness.faux.state.callCount).toBe(1);
+		},
+	);
+
+	it("retires tracked followers when a cancelled hook prevents the run from starting", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("before_agent_start", async () => {
+						entered.resolve();
+						await release.promise;
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		const session = harness.session;
+		const first = session.submitUserMessage("first", { whenBusy: "reject" });
+		await entered.promise;
+		const queued = Promise.withResolvers<void>();
+		session.subscribe((event) => {
+			if (event.type === "queue_update" && event.followUp.length) queued.resolve();
+		});
+		try {
+			const second = session.submitUserMessage("second", { whenBusy: "followUp" });
+			await queued.promise;
+			expect(first.cancel()).toBe("cancelled");
+			await session.waitForIdle();
+			expect(await second.result).toEqual({ status: "cancelled" });
+			expect(session.agent.hasQueuedMessages()).toBe(false);
+		} finally {
+			release.resolve();
+		}
+	});
+
+	it("cancels only the identified equal queued message and refuses cancellation after selection", async () => {
+		const { harness, waitForToolStart, promptPromise, releaseToolExecution } = await createWaitingHarness();
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+			fauxAssistantMessage("followed"),
+		]);
+		const session = harness.session;
+		await waitForToolStart;
+		const queued = Promise.withResolvers<void>();
+		session.subscribe((event) => {
+			if (event.type === "queue_update" && event.followUp.length === 2) queued.resolve();
+		});
+		const a = session.submitUserMessage("same", { whenBusy: "followUp" });
+		const b = session.submitUserMessage("same", { whenBusy: "followUp" });
+		let selected: ReturnType<typeof b.cancel> | undefined;
+		try {
+			await queued.promise;
+			expect(harness.eventsOfType("queue_update").at(-1)?.followUpIds).toEqual([a.inputId, b.inputId]);
+			expect(a.cancel()).toBe("cancelled");
+			expect(await a.result).toEqual({ status: "cancelled" });
+			session.subscribe((event) => {
+				if (event.type === "turn_start" && session.pendingMessageCount === 0) selected = b.cancel();
+			});
+		} finally {
+			releaseToolExecution();
+		}
+		await promptPromise;
+		expect(selected).toBe("too_late");
+		expect(await b.result).toEqual({ status: "started", text: "same" });
+		expect(getUserTexts(harness)).toEqual(["start", "same"]);
+		expect(harness.eventsOfType("response_end")).toMatchObject([{ inputIds: [b.inputId], hasUntrackedInput: false }]);
+	});
+
 	it("dispatches extension commands immediately when prompted while idle", async () => {
 		const commandRuns: string[] = [];
 		const harness = await createHarness({

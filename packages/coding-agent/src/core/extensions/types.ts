@@ -63,6 +63,7 @@ import type { CompactionPreparation, CompactionResult } from "../compaction/inde
 import type { EventBus } from "../event-bus.ts";
 import type { ExecOptions, ExecResult } from "../exec.ts";
 import type { ReadonlyFooterDataProvider } from "../footer-data-provider.ts";
+import type { InputSubmission, ResponseEndEvent, SubmitInputOptions } from "../input-submissions.ts";
 import type { KeybindingsManager } from "../keybindings.ts";
 import type { McpServerConfig, McpServerRegistry, RegisteredMcpServer } from "../mcp-servers.ts";
 import type { CustomMessage } from "../messages.ts";
@@ -905,6 +906,13 @@ export interface SessionTreeEvent {
 	fromExtension?: boolean;
 }
 
+/** Paired even when a before-switch handler vetoes the change or validation fails. */
+export interface SessionTransitionEvent {
+	type: "session_transition";
+	transitionId: string;
+	state: "pending" | "cancelled" | "failed" | "completed";
+}
+
 export type SessionEvent =
 	| SessionStartEvent
 	| SessionInfoChangedEvent
@@ -914,6 +922,7 @@ export type SessionEvent =
 	| SessionCompactEvent
 	| SessionCompactFailedEvent
 	| SessionShutdownEvent
+	| SessionTransitionEvent
 	| SessionBeforeTreeEvent
 	| SessionTreeEvent;
 
@@ -988,6 +997,9 @@ interface BeforeAgentStartEventBase {
 
 /** A run started by a submitted prompt, RPC prompt, or `pi.sendUserMessage()`. */
 export interface BeforeAgentStartUserEvent extends BeforeAgentStartEventBase {
+	/** Only submitted text carries an input id. Discard work if the signal aborts. */
+	inputId?: string;
+	signal?: AbortSignal;
 	messageType: "user";
 	/** The raw user prompt text (after expansion). */
 	prompt: string;
@@ -1122,6 +1134,8 @@ export interface TurnEndEvent extends BoundaryState {
 
 /** Fired when a message starts (user, assistant, or toolResult) */
 export interface MessageStartEvent {
+	inputId?: string;
+	responseId?: string;
 	type: "message_start";
 	message: AgentMessage;
 }
@@ -1218,6 +1232,9 @@ export type InputSource = "interactive" | "rpc" | "extension";
 
 /** Fired when user input is received, before agent processing */
 export interface InputEvent {
+	/** Only submitted text carries an input id. Discard work if the signal aborts. */
+	inputId?: string;
+	signal?: AbortSignal;
 	type: "input";
 	/** The input text */
 	text: string;
@@ -1473,6 +1490,7 @@ export type ExtensionEvent =
 	| TurnStartEvent
 	| TurnEndEvent
 	| MessageStartEvent
+	| ResponseEndEvent
 	| MessageUpdateEvent
 	| MessageEndEvent
 	| ToolExecutionStartEvent
@@ -1689,6 +1707,7 @@ export interface ExtensionAPI {
 	): () => void;
 	on(event: "session_compact", handler: ExtensionHandler<SessionCompactEvent>): () => void;
 	on(event: "session_compact_failed", handler: ExtensionHandler<SessionCompactFailedEvent>): () => void;
+	on(event: "session_transition", handler: ExtensionHandler<SessionTransitionEvent>): () => void;
 	on(event: "session_shutdown", handler: ExtensionHandler<SessionShutdownEvent>): () => void;
 	on(event: "mcp_servers_change", handler: ExtensionHandler<McpServersChangeEvent>): () => void;
 	on(
@@ -1724,6 +1743,7 @@ export interface ExtensionAPI {
 	on(event: "ui_prompt_end", handler: ExtensionHandler<UIPromptEndEvent>): () => void;
 	on(event: "turn_start", handler: ExtensionHandler<TurnStartEvent>): () => void;
 	on(event: "turn_end", handler: ExtensionHandler<TurnEndEvent, TurnEndEventResult>): () => void;
+	on(event: "response_end", handler: ExtensionHandler<ResponseEndEvent>): () => void;
 	on(event: "message_start", handler: ExtensionHandler<MessageStartEvent>): () => void;
 	on(event: "message_update", handler: ExtensionHandler<MessageUpdateEvent>): () => void;
 	on(event: "message_end", handler: ExtensionHandler<MessageEndEvent, MessageEndEventResult>): () => void;
@@ -1819,6 +1839,9 @@ export interface ExtensionAPI {
 		content: string | (TextContent | ImageContent)[],
 		options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean },
 	): void;
+
+	/** Submit literal user text. Observe result outside the hook so the agent can advance. */
+	submitUserMessage(text: string, options: SubmitInputOptions): InputSubmission;
 
 	/** Append a custom entry to the session for state persistence (not sent to LLM). */
 	appendEntry<T = unknown>(customType: string, data?: T): void;
@@ -2248,6 +2271,7 @@ export interface ExtensionRuntimeState {
 export interface ExtensionActions {
 	sendMessage: SendMessageHandler;
 	sendUserMessage: SendUserMessageHandler;
+	submitUserMessage: ExtensionAPI["submitUserMessage"];
 	appendEntry: AppendEntryHandler;
 	appendUsage: AppendUsageHandler;
 	setSessionName: SetSessionNameHandler;

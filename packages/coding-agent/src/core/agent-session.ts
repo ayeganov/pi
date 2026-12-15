@@ -13,6 +13,7 @@
  * Modes use this class and add their own I/O layer on top.
  */
 
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import {
@@ -58,6 +59,7 @@ import {
 	streamSimple,
 } from "@earendil-works/pi-ai/compat";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
+import { raceWithAbortSignal } from "../utils/abort.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { processImage } from "../utils/image-process.ts";
 import { sleep } from "../utils/sleep.ts";
@@ -102,6 +104,7 @@ import {
 	type SessionBoundaryDraft,
 	type SessionCompactFailedEvent,
 	type SessionStartEvent,
+	type SessionTransitionEvent,
 	type ShutdownHandler,
 	type ToolDefinition,
 	type ToolExecutionEndEvent,
@@ -115,6 +118,14 @@ import {
 	wrapRegisteredTools,
 } from "./extensions/index.ts";
 import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "./extensions/runner.ts";
+import {
+	type CancelInputResult,
+	type InputSubmission,
+	InputSubmissions,
+	type PendingInput,
+	type ResponseEndEvent,
+	type SubmitInputOptions,
+} from "./input-submissions.ts";
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
 import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./messages.ts";
 import { ModelRegistry } from "./model-registry.ts";
@@ -207,9 +218,13 @@ type WithParentToolCallId<E> = E extends {
 	? E & { parentToolCallId?: string }
 	: E;
 
+type CorrelatedAgentEvent = Exclude<AgentEvent, { type: "message_start" }> | MessageStartEvent;
+
 /** Session-specific events that extend the core AgentEvent */
 export type AgentSessionEvent =
-	| WithParentToolCallId<Exclude<AgentEvent, { type: "agent_end" }>>
+	| WithParentToolCallId<Exclude<CorrelatedAgentEvent, { type: "agent_end" }>>
+	| ResponseEndEvent
+	| SessionTransitionEvent
 	| {
 			type: "agent_end";
 			messages: AgentMessage[];
@@ -218,6 +233,8 @@ export type AgentSessionEvent =
 	| { type: "agent_settled"; aborted: boolean }
 	| {
 			type: "queue_update";
+			steeringIds?: readonly (string | null)[];
+			followUpIds?: readonly (string | null)[];
 			steering: readonly string[];
 			followUp: readonly string[];
 	  }
@@ -440,14 +457,14 @@ export class AgentSession {
 	private _unsubscribeAgent?: () => void;
 	private _eventListeners: AgentSessionEventListener[] = [];
 	private _isAgentRunActive = false;
-	private _promptPreflightCount = 0;
-	private _retired = false;
+	private _untrackedPreflights = 0;
+	private _lifetime = new AbortController();
+	private _transitionId?: string;
 	private _agentRunAbortRequested = false;
 	private _idleWaitPromise: Promise<void> | undefined;
 	private _resolveIdleWait: (() => void) | undefined;
 
-	/** Identify session submissions at delivery even when an unrelated prompt has identical text. */
-	private _queuedUserMessages = new WeakSet<AgentMessage>();
+	private readonly _inputs: InputSubmissions;
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	private _pendingNextTurnMessages: CustomMessage[] = [];
 	/** Context-only custom messages queued during a run, flushed once the current turn's tool results are in. */
@@ -541,6 +558,7 @@ export class AgentSession {
 
 	constructor(config: AgentSessionConfig) {
 		this.agent = config.agent;
+		this._inputs = new InputSubmissions(this.agent);
 		this.sessionManager = config.sessionManager;
 		this.settingsManager = config.settingsManager;
 		this._scopedModels = config.scopedModels ?? [];
@@ -1127,22 +1145,28 @@ export class AgentSession {
 		}
 	}
 
-	private _queuedUsers(lane: "steer" | "followUp"): UserMessage[] {
-		return this.agent
-			.getQueuedMessages(lane)
-			.filter((message): message is UserMessage => message.role === "user" && this._queuedUserMessages.has(message));
-	}
-
-	private _queuedTexts(lane: "steer" | "followUp"): string[] {
-		return this._queuedUsers(lane).map((message) => contentText(message.content, ""));
+	private _queuedTexts(messages: readonly UserMessage[]): string[] {
+		return messages.map((message) => contentText(message.content, ""));
 	}
 
 	private _emitQueueUpdate(): void {
+		const steering = this._inputs.queued("steer");
+		const followUp = this._inputs.queued("followUp");
 		this._emit({
 			type: "queue_update",
-			steering: this._queuedTexts("steer"),
-			followUp: this._queuedTexts("followUp"),
+			steering: this._queuedTexts(steering),
+			followUp: this._queuedTexts(followUp),
+			steeringIds: this._inputs.queueIds(steering),
+			followUpIds: this._inputs.queueIds(followUp),
 		});
+	}
+
+	private async _endResponse(status: ResponseEndEvent["status"], errorMessage?: string): Promise<void> {
+		const event = this._inputs.end(status, errorMessage);
+		if (event) {
+			await this._extensionRunner.emit(event);
+			this._emit(event);
+		}
 	}
 
 	private async _emitSessionCompactFailed(event: Omit<SessionCompactFailedEvent, "type">): Promise<void> {
@@ -1171,6 +1195,8 @@ export class AgentSession {
 	}
 
 	private async _emitAgentSettled(): Promise<void> {
+		this._inputs.settled();
+		await this._endResponse("aborted");
 		this._cacheWarmer?.onAgentSettled();
 		this._isAgentRunActive = false;
 		this._isEmittingAgentSettled = true;
@@ -1212,9 +1238,12 @@ export class AgentSession {
 				this._nestedToolCalls.clear();
 			}
 		}
+		let dispatched: CorrelatedAgentEvent = event;
 		if (event.type === "message_start" && event.message.role === "user") {
 			this._overflowRecoveryAttempted = false;
-			if (this._queuedUserMessages.delete(event.message)) {
+			const { queued, inputId, responseId } = this._inputs.start(event.message);
+			if (inputId) dispatched = { ...event, inputId, responseId };
+			if (queued) {
 				this._emitQueueUpdate();
 				// Normalize queued images at delivery using the current model's limits (#11738).
 				const content = event.message.content;
@@ -1225,8 +1254,12 @@ export class AgentSession {
 		}
 
 		// Emit to extensions first, then notify public listeners.
-		await this._emitExtensionEvent(event);
-		this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
+		await this._emitExtensionEvent(dispatched);
+		if (dispatched.type === "agent_end") {
+			this._emit({ ...dispatched, willRetry: this._willRetryAfterAgentEnd(dispatched) });
+		} else {
+			this._emit(dispatched);
+		}
 
 		// Handle session persistence
 		if (event.type === "message_end") {
@@ -1279,6 +1312,17 @@ export class AgentSession {
 		// handlers queued.
 		if (event.type === "turn_end") {
 			this._flushPendingCustomMessages();
+			// A single run may contain several independent follow-ups. Errors, unlike
+			// successful turns, can continue through retry or overflow recovery.
+			const message = event.message;
+			if (
+				message.role === "assistant" &&
+				message.stopReason !== "error" &&
+				message.stopReason !== "aborted" &&
+				!message.content.some((part) => part.type === "toolCall")
+			) {
+				await this._endResponse("completed");
+			}
 		}
 	};
 
@@ -1385,7 +1429,7 @@ export class AgentSession {
 	}
 
 	/** Emit extension events based on agent events */
-	private async _emitExtensionEvent(event: AgentEvent): Promise<void> {
+	private async _emitExtensionEvent(event: CorrelatedAgentEvent): Promise<void> {
 		if (event.type === "agent_start") {
 			this._turnIndex = 0;
 			await this._extensionRunner.emit({ type: "agent_start" });
@@ -1404,11 +1448,7 @@ export class AgentSession {
 			}
 			this._turnIndex++;
 		} else if (event.type === "message_start") {
-			const extensionEvent: MessageStartEvent = {
-				type: "message_start",
-				message: event.message,
-			};
-			await this._extensionRunner.emit(extensionEvent);
+			await this._extensionRunner.emit(event);
 		} else if (event.type === "message_update") {
 			const extensionEvent: MessageUpdateEvent = {
 				type: "message_update",
@@ -1495,7 +1535,8 @@ export class AgentSession {
 	 * Call this when completely done with the session.
 	 */
 	dispose(): void {
-		this._retired = true;
+		this._retireInputs();
+		this._inputs.settled();
 		try {
 			this.abortRetry();
 			this.abortCompaction();
@@ -1995,14 +2036,24 @@ export class AgentSession {
 	 * starting another, and an abort requested meanwhile aborts the run as soon as it exists.
 	 * @param onStarted Called once the run's messages are prepared, before the first request.
 	 */
-	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
+	private async _startRun(
+		trigger: BeforeAgentStartTrigger,
+		onStarted?: () => void,
+		input?: PendingInput,
+	): Promise<void> {
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
 		let messages: AgentMessage[];
 		try {
-			messages = await this._prepareRun(trigger);
+			messages = await this._prepareRun(trigger, input);
+			if (trigger.messageType === "user") trigger.signal?.throwIfAborted();
 		} catch (error) {
 			this._isAgentRunActive = false;
+			if (this._inputs.hasPending && this.agent.hasQueuedMessages()) {
+				// No run will drain inputs queued while the initial hook was blocked.
+				this._inputs.cancelQueued();
+				this._emitQueueUpdate();
+			}
 			this._flushPendingBashMessages();
 			this._flushPendingCustomMessages();
 			this._resolveIdleWaitIfIdle();
@@ -2048,7 +2099,7 @@ export class AgentSession {
 	 * message followed by pending nextTurn messages (consumed here) and handler messages, with a
 	 * system patch first when the prompt changed.
 	 */
-	private async _prepareRun(trigger: BeforeAgentStartTrigger): Promise<AgentMessage[]> {
+	private async _prepareRun(trigger: BeforeAgentStartTrigger, input?: PendingInput): Promise<AgentMessage[]> {
 		// Check if we need to compact before sending (catches aborted responses).
 		// The starting message is sent below, so do not call agent.continue() here.
 		const lastAssistant = this._findLastAssistantMessage();
@@ -2057,7 +2108,14 @@ export class AgentSession {
 		}
 
 		const selectedToolsBefore = this._baseSystemPromptOptions.selectedTools;
-		const result = await this._extensionRunner.emitBeforeAgentStart(trigger, this._currentBaseSystemPromptOptions());
+		let signal: AbortSignal | undefined;
+		if (trigger.messageType === "user") signal = trigger.signal;
+		signal?.throwIfAborted();
+		const result = await raceWithAbortSignal(
+			this._extensionRunner.emitBeforeAgentStart(trigger, this._currentBaseSystemPromptOptions()),
+			signal,
+		);
+		signal?.throwIfAborted();
 		// Handlers may edit event.systemPromptOptions.selectedTools or call setActiveTools(),
 		// which updates the live loadout instead. An explicit edit wins; otherwise the live
 		// loadout is authoritative, so a setActiveTools() call is not undone here.
@@ -2075,11 +2133,14 @@ export class AgentSession {
 			const normalized = await this._normalizePromptImages(trigger.images);
 			const text =
 				normalized.hints.length > 0 ? `${trigger.prompt}\n\n${normalized.hints.join("\n")}` : trigger.prompt;
-			messages.push({
+			signal?.throwIfAborted();
+			const message: UserMessage = {
 				role: "user",
 				content: [{ type: "text", text }, ...normalized.images],
 				timestamp: Date.now(),
-			});
+			};
+			if (input) this._inputs.track(message, false, input);
+			messages.push(message);
 		}
 		// Inject any pending "nextTurn" messages as context alongside the starting message
 		messages.push(...this._pendingNextTurnMessages);
@@ -2136,6 +2197,11 @@ export class AgentSession {
 
 		// The low-level loop drains both queues before agent_end. Messages queued by
 		// agent_end handlers require a fresh run before pre-settlement handlers fire.
+		if (message.stopReason === "error" || message.stopReason === "aborted") {
+			await this._endResponse(message.stopReason, message.errorMessage);
+		} else {
+			await this._endResponse("completed");
+		}
 		return !this._agentRunAbortRequested && this.agent.hasQueuedMessages();
 	}
 
@@ -2163,14 +2229,77 @@ export class AgentSession {
 		}
 	}
 
+	/** Tell producers exactly when a native replacement is undecided. */
+	async beginTransition(): Promise<string> {
+		this._assertAcceptingInput();
+		if (this._transitionId) throw new Error("Session transition already in progress");
+		const transitionId = randomUUID();
+		this._transitionId = transitionId;
+		const event: SessionTransitionEvent = { type: "session_transition", transitionId, state: "pending" };
+		await this._extensionRunner.emit(event);
+		this._emit(event);
+		return transitionId;
+	}
+
+	async finishTransition(
+		transitionId: string,
+		state: Exclude<SessionTransitionEvent["state"], "pending">,
+	): Promise<void> {
+		if (this._transitionId === transitionId) this._transitionId = undefined;
+		// After teardown, only the replacement has a live extension runner.
+		if (this._lifetime.signal.aborted) return;
+		const event: SessionTransitionEvent = { type: "session_transition", transitionId, state };
+		await this._extensionRunner.emit(event);
+		this._emit(event);
+	}
+
 	/** Stop pending input hooks from committing after session teardown begins. */
 	retire(): Promise<void> {
-		this._retired = true;
+		this._retireInputs();
 		return this.abort();
 	}
 
+	private _retireInputs(): void {
+		this._lifetime.abort(new Error("Session retired before input was accepted"));
+		this._inputs.retire();
+	}
+
 	private _assertAcceptingInput(): void {
-		if (this._retired) throw new Error("Session retired before input was accepted");
+		this._lifetime.signal.throwIfAborted();
+	}
+
+	/** A receipt tracks intake, independently of the eventual model response. */
+	submitUserMessage(text: string, options: SubmitInputOptions, rpcId?: string): InputSubmission {
+		const busy =
+			this._untrackedPreflights > 0 || this._inputs.hasPending || this.isStreaming || this.agent.hasQueuedMessages();
+		const { input, result } = this._inputs.begin(rpcId ?? randomUUID(), options.requireExactInput === true);
+		const submission: InputSubmission = {
+			inputId: input.id,
+			result,
+			cancel: () => this.cancelInput(input.id),
+		};
+		if (this._lifetime.signal.aborted) {
+			this._inputs.finish(input, { status: "rejected", reason: "retired" });
+			return submission;
+		}
+		const requiresIdle = options.whenBusy === "reject";
+		if (this._transitionId || this.isCompacting || this._isEmittingAgentSettled || (requiresIdle && busy)) {
+			this._inputs.finish(input, { status: "rejected", reason: "busy" });
+			return submission;
+		}
+		const prompt: PromptOptions = { expandPromptTemplates: false, source: "extension" };
+		if (rpcId) prompt.source = "rpc";
+		if (options.whenBusy !== "reject") prompt.streamingBehavior = options.whenBusy;
+		void this._prompt(text, prompt, input).catch(() => {
+			this._inputs.finish(input, { status: "rejected", reason: "failed" });
+		});
+		return submission;
+	}
+
+	cancelInput(inputId: string): CancelInputResult {
+		const status = this._inputs.cancel(inputId);
+		if (status === "cancelled") this._emitQueueUpdate();
+		return status;
 	}
 
 	private async _runInputHandlers(
@@ -2178,13 +2307,16 @@ export class AgentSession {
 		images: ImageContent[] | undefined,
 		source: InputSource,
 		streamingBehavior?: "steer" | "followUp",
+		input?: PendingInput,
 	): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> {
 		if (!this._extensionRunner.hasHandlers("input")) {
 			return { text, images };
 		}
 
-		const inputResult = await this._extensionRunner.emitInput(text, images, source, streamingBehavior);
-		this._assertAcceptingInput();
+		const signal = input?.controller.signal ?? this._lifetime.signal;
+		const handled = this._extensionRunner.emitInput(text, images, source, streamingBehavior, input?.id, signal);
+		const inputResult = await raceWithAbortSignal(handled, signal);
+		signal.throwIfAborted();
 		if (inputResult.action === "handled") {
 			return undefined;
 		}
@@ -2227,6 +2359,11 @@ export class AgentSession {
 	 * @throws Error if no model selected or no API key available (when not streaming)
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
+		return this._prompt(text, options);
+	}
+
+	private async _prompt(text: string, options?: PromptOptions, input?: PendingInput): Promise<void> {
+		const signal = input?.controller.signal ?? this._lifetime.signal;
 		this._assertAcceptingInput();
 		if (this._isEmittingAgentSettled) {
 			this._deferredSettledActions.push(async () => await this.prompt(text, options));
@@ -2254,32 +2391,48 @@ export class AgentSession {
 
 		// Reserve the context through async input hooks and auth checks so tree navigation cannot
 		// start meanwhile (#9154).
-		this._promptPreflightCount++;
+		if (!input) this._untrackedPreflights++;
 		let prepared: { text: string; images: ImageContent[] | undefined } | undefined;
 		try {
-			prepared = await this._preparePrompt(text, options);
-			this._assertAcceptingInput();
-			if (!prepared) return;
-			// A prompt sent while a run streams is queued into it, without requiring a model and auth.
-			if (this.isStreaming) {
-				this._queuePrompt(prepared.text, prepared.images, options);
+			prepared = await this._preparePrompt(text, options, input);
+			signal.throwIfAborted();
+			if (!prepared) {
+				if (input) this._inputs.finish(input, { status: "handled" });
 				return;
 			}
-			await this._validateModelAndAuth();
-			this._assertAcceptingInput();
+			if (input?.exact && (prepared.text !== text || prepared.images?.length)) {
+				this._inputs.finish(input, { status: "rejected", reason: "transformed" });
+				return;
+			}
+			// A prompt sent while a run streams is queued into it, without requiring a model and auth.
+			if (this.isStreaming) {
+				this._queuePrompt(prepared.text, prepared.images, options, input);
+				return;
+			}
+			try {
+				await raceWithAbortSignal(this._validateModelAndAuth(signal), signal);
+			} catch (error) {
+				if (!input) throw error;
+				if (!this.model) this._inputs.finish(input, { status: "rejected", reason: "no_model" });
+				else this._inputs.finish(input, { status: "rejected", reason: "auth" });
+				return;
+			}
+			signal.throwIfAborted();
 		} finally {
-			this._promptPreflightCount--;
+			if (!input) this._untrackedPreflights--;
 		}
 		// Check again: validating auth and returning from the awaits above yield, so a prompt sent in
 		// the same tick may have started a run meanwhile (#12186). Starting a second run would fail in
 		// agent.prompt() after before_agent_start ran and nextTurn messages were consumed. No await
 		// separates this check from _startRun marking the run active, so only one prompt can start.
 		if (this.isStreaming) {
-			this._queuePrompt(prepared.text, prepared.images, options);
+			this._queuePrompt(prepared.text, prepared.images, options, input);
 			return;
 		}
-		await this._startRun({ messageType: "user", prompt: prepared.text, images: prepared.images }, () =>
-			preflightResult?.("started"),
+		await this._startRun(
+			{ messageType: "user", prompt: prepared.text, images: prepared.images, inputId: input?.id, signal },
+			() => preflightResult?.("started"),
+			input,
 		);
 	}
 
@@ -2290,6 +2443,7 @@ export class AgentSession {
 	private async _preparePrompt(
 		text: string,
 		options?: PromptOptions,
+		input?: PendingInput,
 	): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> {
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const preflightResult = options?.preflightResult;
@@ -2300,6 +2454,7 @@ export class AgentSession {
 			options?.images,
 			options?.source ?? "interactive",
 			this.isStreaming ? options?.streamingBehavior : undefined,
+			input,
 		);
 		if (!processedInput) {
 			preflightResult?.("handled");
@@ -2318,14 +2473,14 @@ export class AgentSession {
 	}
 
 	/** Throw when no model is selected or its provider has no usable auth. */
-	private async _validateModelAndAuth(): Promise<void> {
+	private async _validateModelAndAuth(signal: AbortSignal): Promise<void> {
 		if (!this.model) {
 			throw new Error(formatNoModelSelectedMessage());
 		}
 
 		const hasConfiguredAuth =
 			this._modelRuntime.hasConfiguredAuth(this.model.provider) ||
-			(await this._modelRuntime.checkAuth(this.model.provider)) !== undefined;
+			(await this._modelRuntime.checkAuth(this.model.provider, { signal })) !== undefined;
 		if (!hasConfiguredAuth) {
 			const isOAuth = this._modelRuntime.isUsingOAuth(this.model.provider);
 			if (isOAuth) {
@@ -2340,13 +2495,22 @@ export class AgentSession {
 	}
 
 	/** Queue an expanded prompt into the active run by its streamingBehavior; throws without one. */
-	private _queuePrompt(text: string, images: ImageContent[] | undefined, options: PromptOptions | undefined): void {
+	private _queuePrompt(
+		text: string,
+		images: ImageContent[] | undefined,
+		options: PromptOptions | undefined,
+		input?: PendingInput,
+	): void {
 		if (!options?.streamingBehavior) {
+			if (input) {
+				this._inputs.finish(input, { status: "rejected", reason: "busy" });
+				return;
+			}
 			throw new Error(
 				"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
 			);
 		}
-		this._enqueueUserMessage(options.streamingBehavior, text, images);
+		this._enqueueUserMessage(options.streamingBehavior, text, images, input);
 		options.preflightResult?.("queued");
 	}
 
@@ -2421,19 +2585,26 @@ export class AgentSession {
 			this._throwIfExtensionCommand(text);
 		}
 
-		const processedInput = await this._runInputHandlers(
-			text,
-			images,
-			source,
-			this.isStreaming ? behavior : undefined,
-		);
-		if (!processedInput) return "handled";
+		const signal = this._lifetime.signal;
+		this._untrackedPreflights++;
+		try {
+			const processedInput = await this._runInputHandlers(
+				text,
+				images,
+				source,
+				this.isStreaming ? behavior : undefined,
+			);
+			signal.throwIfAborted();
+			if (!processedInput) return "handled";
 
-		let expandedText = this._expandSkillCommand(processedInput.text);
-		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
+			let expandedText = this._expandSkillCommand(processedInput.text);
+			expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
-		this._enqueueUserMessage(behavior, expandedText, processedInput.images);
-		return "queued";
+			this._enqueueUserMessage(behavior, expandedText, processedInput.images);
+			return "queued";
+		} finally {
+			this._untrackedPreflights--;
+		}
 	}
 
 	/**
@@ -2469,12 +2640,17 @@ export class AgentSession {
 		return this._queueUserInput(text, images, "followUp", options?.source ?? "interactive");
 	}
 
-	private _enqueueUserMessage(lane: "steer" | "followUp", text: string, images?: ImageContent[]): void {
+	private _enqueueUserMessage(
+		lane: "steer" | "followUp",
+		text: string,
+		images?: ImageContent[],
+		input?: PendingInput,
+	): void {
 		this._assertAcceptingInput();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) content.push(...images);
 		const message: UserMessage = { role: "user", content, timestamp: Date.now() };
-		this._queuedUserMessages.add(message);
+		this._inputs.track(message, true, input);
 		if (lane === "followUp") this.agent.followUp(message);
 		else this.agent.steer(message);
 		this._emitQueueUpdate();
@@ -2634,26 +2810,28 @@ export class AgentSession {
 	 * @returns Object with steering and followUp arrays
 	 */
 	clearQueue(): { steering: string[]; followUp: string[] } {
-		const steering = this._queuedTexts("steer");
-		const followUp = this._queuedTexts("followUp");
+		const steering = this._inputs.queued("steer");
+		const followUp = this._inputs.queued("followUp");
 		this.agent.clearAllQueues();
+		this._inputs.cleared(steering);
+		this._inputs.cleared(followUp);
 		this._emitQueueUpdate();
-		return { steering, followUp };
+		return { steering: this._queuedTexts(steering), followUp: this._queuedTexts(followUp) };
 	}
 
 	/** Number of pending messages (includes both steering and follow-up) */
 	get pendingMessageCount(): number {
-		return this._queuedUsers("steer").length + this._queuedUsers("followUp").length;
+		return this._inputs.queued("steer").length + this._inputs.queued("followUp").length;
 	}
 
 	/** Get pending steering messages (read-only) */
 	getSteeringMessages(): readonly string[] {
-		return this._queuedTexts("steer");
+		return this._queuedTexts(this._inputs.queued("steer"));
 	}
 
 	/** Get pending follow-up messages (read-only) */
 	getFollowUpMessages(): readonly string[] {
-		return this._queuedTexts("followUp");
+		return this._queuedTexts(this._inputs.queued("followUp"));
 	}
 
 	get resourceLoader(): ResourceLoader {
@@ -3615,6 +3793,7 @@ export class AgentSession {
 						});
 					});
 				},
+				submitUserMessage: (text, options) => this.submitUserMessage(text, options),
 				sendUserMessage: (content, options) => {
 					this.sendUserMessage(content, options).catch((err) => {
 						runner.emitError({
@@ -3661,7 +3840,12 @@ export class AgentSession {
 			{
 				getModel: () => this.model,
 				getScopedModels: () => this._scopedModels,
-				isIdle: () => this.isIdle,
+				isIdle: () =>
+					this.isIdle &&
+					this._untrackedPreflights === 0 &&
+					!this._inputs.hasPending &&
+					!this._transitionId &&
+					!this._lifetime.signal.aborted,
 				isProjectTrusted: () => this.settingsManager.isProjectTrusted(),
 				getSignal: () => this.agent.signal,
 				abort: () => {
@@ -3890,40 +4074,49 @@ export class AgentSession {
 			throw new Error("Wait for compaction to finish before reloading.");
 		}
 
-		const oldRunner = this._extensionRunner;
-		const previousFlagValues = oldRunner.getFlagValues();
-		await emitSessionShutdownEvent(oldRunner, { type: "session_shutdown", reason: "reload" });
-		oldRunner.invalidate();
-		const getDefaultTools = () =>
-			this._usesDefaultTools
-				? applyToolModifiers(
-						this.settingsManager.getDefaultTools() ?? DEFAULT_TOOL_NAMES,
-						this._defaultToolModifiers,
-					)
-				: [];
-		const previousDefaultTools = new Set(getDefaultTools());
-		await this.settingsManager.reload();
-		this.syncQueueModesFromSettings();
-		resetApiProviders();
-		await this._resourceLoader.reload();
-		// Activate tools newly added to defaultTools. Removed ones stay active, and tools disabled
-		// during the session stay disabled unless the setting newly adds them.
-		const addedDefaultTools = getDefaultTools().filter((name) => !previousDefaultTools.has(name));
-		// Tools the new extensions register later, such as MCP tools, are pending until then.
-		for (const name of this.getActiveToolNames()) this._pendingToolNames.add(name);
-		this._restoredToolNames = new Set(this.getActiveToolNames());
-		this._buildRuntime({
-			activeToolNames: [...this.getActiveToolNames(), ...addedDefaultTools],
-			flagValues: previousFlagValues,
-			includeAllExtensionTools: true,
-		});
+		const transitionId = await this.beginTransition();
+		try {
+			this._retireInputs();
+			const oldRunner = this._extensionRunner;
+			const previousFlagValues = oldRunner.getFlagValues();
+			await emitSessionShutdownEvent(oldRunner, { type: "session_shutdown", reason: "reload" });
+			oldRunner.invalidate();
+			const getDefaultTools = () =>
+				this._usesDefaultTools
+					? applyToolModifiers(
+							this.settingsManager.getDefaultTools() ?? DEFAULT_TOOL_NAMES,
+							this._defaultToolModifiers,
+						)
+					: [];
+			const previousDefaultTools = new Set(getDefaultTools());
+			await this.settingsManager.reload();
+			this.syncQueueModesFromSettings();
+			resetApiProviders();
+			await this._resourceLoader.reload();
+			// Activate tools newly added to defaultTools. Removed ones stay active, and tools disabled
+			// during the session stay disabled unless the setting newly adds them.
+			const addedDefaultTools = getDefaultTools().filter((name) => !previousDefaultTools.has(name));
+			// Tools the new extensions register later, such as MCP tools, are pending until then.
+			for (const name of this.getActiveToolNames()) this._pendingToolNames.add(name);
+			this._restoredToolNames = new Set(this.getActiveToolNames());
+			this._buildRuntime({
+				activeToolNames: [...this.getActiveToolNames(), ...addedDefaultTools],
+				flagValues: previousFlagValues,
+				includeAllExtensionTools: true,
+			});
 
-		if (this._extensionsBound) {
-			await options?.beforeSessionStart?.();
-			await this._extensionRunner.emit({ type: "session_start", reason: "reload" });
-			this._extensionRunner.reportUnhandledMcpServers();
-			await this.extendResourcesFromExtensions("reload");
+			this._lifetime = new AbortController();
+			if (this._extensionsBound) {
+				await options?.beforeSessionStart?.();
+				await this._extensionRunner.emit({ type: "session_start", reason: "reload" });
+				this._extensionRunner.reportUnhandledMcpServers();
+				await this.extendResourcesFromExtensions("reload");
+			}
+		} catch (error) {
+			await this.finishTransition(transitionId, "failed");
+			throw error;
 		}
+		await this.finishTransition(transitionId, "completed");
 	}
 
 	// =========================================================================
@@ -4194,7 +4387,7 @@ export class AgentSession {
 		targetId: string,
 		options: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string } = {},
 	): Promise<{ editorText?: string; cancelled: boolean; aborted?: boolean; summaryEntry?: BranchSummaryEntry }> {
-		if (this.isStreaming || this._promptPreflightCount > 0) {
+		if (this.isStreaming || this._untrackedPreflights > 0 || this._inputs.hasPending) {
 			throw new Error("Wait for the current response to finish before navigating the session tree.");
 		}
 		if (this.isCompacting) {

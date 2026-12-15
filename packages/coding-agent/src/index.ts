@@ -167,6 +167,7 @@ export type {
 	SessionInfoChangedEvent,
 	SessionShutdownEvent,
 	SessionStartEvent,
+	SessionTransitionEvent,
 	SessionTreeEvent,
 	SlashCommandInfo,
 	SlashCommandSource,
@@ -224,6 +225,14 @@ export {
 } from "./core/extensions/index.ts";
 // Footer data provider (git branch + extension statuses - data not otherwise available to extensions)
 export type { ReadonlyFooterDataProvider } from "./core/footer-data-provider.ts";
+export type {
+	CancelInputResult,
+	InputRejection,
+	InputResult,
+	InputSubmission,
+	ResponseEndEvent,
+	SubmitInputOptions,
+} from "./core/input-submissions.ts";
 export type { RegisteredMcpServer } from "./core/mcp-servers.ts";
 export { convertToLlm } from "./core/messages.ts";
 export { ModelRegistry } from "./core/model-registry.ts";

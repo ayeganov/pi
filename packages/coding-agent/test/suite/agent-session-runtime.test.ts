@@ -159,6 +159,65 @@ describe("AgentSessionRuntime characterization", () => {
 		});
 	});
 
+	it("pairs vetoes, validation failures and replacements with their transition", async () => {
+		const states: string[] = [];
+		const ids: string[] = [];
+		let veto = true;
+		const { runtime } = await createRuntimeForTest((pi) => {
+			pi.on("session_transition", (event) => {
+				states.push(event.state);
+				ids.push(event.transitionId);
+			});
+			pi.on("session_before_switch", () => ({ cancel: veto }));
+		});
+		expect(await runtime.newSession()).toEqual({ cancelled: true });
+		await expect(runtime.fork("missing")).rejects.toThrow("Invalid entry ID");
+		veto = false;
+		expect(await runtime.newSession()).toEqual({ cancelled: false });
+		expect(states).toEqual(["pending", "cancelled", "pending", "failed", "pending", "completed"]);
+		expect(new Set(ids).size).toBe(3);
+		for (let i = 0; i < ids.length; i += 2) expect(ids[i + 1]).toBe(ids[i]);
+	});
+
+	it.each(["replace", "reload"])(
+		"cancels a suspended extension input on %s without a late provider call",
+		async (action) => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { runtime, faux } = await createRuntimeForTest((pi) => {
+				pi.on("input", async (event) => {
+					if (event.text !== "delayed") return;
+					entered.resolve();
+					await release.promise;
+				});
+			});
+			const previous = runtime.session;
+			let provider = faux;
+			const input = previous.submitUserMessage("delayed", { whenBusy: "reject" });
+			await entered.promise;
+			try {
+				if (action === "replace") await runtime.newSession();
+				else {
+					// reload clears the compat registry, including this suite's faux API.
+					await previous.reload();
+					provider = registerFauxProvider({ api: faux.api, provider: faux.getModel().provider });
+					cleanups.push(provider.unregister);
+				}
+				expect(await input.result).toEqual({ status: "cancelled" });
+			} finally {
+				release.resolve();
+			}
+			provider.setResponses([fauxAssistantMessage("new")]);
+			await runtime.session.prompt("fresh");
+			expect(provider.state.callCount).toBe(1);
+			expect(
+				previous.messages.some(
+					(message) => message.role === "user" && JSON.stringify(message.content).includes("delayed"),
+				),
+			).toBe(false);
+		},
+	);
+
 	it("persists message_end assistant replacements to the session manager", async () => {
 		const { runtime } = await createRuntimeForTest((pi: ExtensionAPI) => {
 			pi.on("message_end", (event) => {

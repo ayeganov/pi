@@ -182,10 +182,75 @@ async function startRpcMode(options: Parameters<typeof createRuntimeHost>[0]): P
 	return { lineHandler: rpcIo.lineHandler!, runtimeHost, cleanup };
 }
 
+// A test never exits the process. Isolate each RPC instance's signal and stdin listeners.
+const signals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
+let savedSignalListeners: Array<[NodeJS.Signals, NodeJS.SignalsListener[]]> = [];
+let savedEndListeners: Array<() => void> = [];
+
+beforeEach(() => {
+	savedSignalListeners = signals.map((signal) => [signal, process.listeners(signal)]);
+	savedEndListeners = process.stdin.listeners("end") as Array<() => void>;
+	for (const signal of signals) process.removeAllListeners(signal);
+	process.stdin.removeAllListeners("end");
+});
+
+afterEach(() => {
+	for (const signal of signals) process.removeAllListeners(signal);
+	process.stdin.removeAllListeners("end");
+	for (const [signal, listeners] of savedSignalListeners) {
+		for (const listener of listeners) process.on(signal, listener);
+	}
+	for (const listener of savedEndListeners) process.stdin.on("end", listener);
+	rpcIo.outputLines = [];
+	rpcIo.lineHandler = undefined;
+	vi.restoreAllMocks();
+});
+
 describe("RPC prompt response semantics", () => {
-	afterEach(() => {
-		rpcIo.outputLines = [];
-		rpcIo.lineHandler = undefined;
+	it("correlates input through hooks and lets cancellation overtake an unresolved RPC submission", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { lineHandler, cleanup } = await startRpcMode({
+			withAuth: true,
+			responseDelayMs: 0,
+			extensionsResult: await createTestExtensionsResult([
+				(pi) => {
+					pi.on("input", async (event) => {
+						if (event.inputId === "a") {
+							entered.resolve();
+							await release.promise;
+						}
+						return { action: "transform", text: event.text.toLowerCase() };
+					});
+				},
+			]),
+		});
+		const submit = { type: "submit_input", message: "YES", whenBusy: "followUp" };
+		try {
+			lineHandler(JSON.stringify({ ...submit, id: "a" }));
+			await entered.promise;
+			lineHandler(JSON.stringify({ type: "cancel_input", inputId: "a", id: "cancel" }));
+			lineHandler(JSON.stringify({ ...submit, id: "b" }));
+			await vi.waitFor(() =>
+				expect(parseOutputLines(rpcIo.outputLines)).toContainEqual(
+					expect.objectContaining({ type: "response_end", inputIds: ["b"], status: "completed" }),
+				),
+			);
+			const output = parseOutputLines(rpcIo.outputLines);
+			expect(output.filter((event) => event.type === "response")).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({ id: "a", data: { status: "cancelled" } }),
+					expect.objectContaining({ id: "cancel", data: { status: "cancelled" } }),
+					expect.objectContaining({ id: "b", data: { status: "started", text: "yes" } }),
+				]),
+			);
+			expect(output.filter((event) => event.type === "message_start" && event.inputId)).toMatchObject([
+				{ inputId: "b" },
+			]);
+		} finally {
+			release.resolve();
+			await cleanup();
+		}
 	});
 
 	it("emits one failure response when prompt preflight rejects", async () => {
@@ -460,13 +525,6 @@ describe("RPC prompt response semantics", () => {
 });
 
 describe("RPC extension shutdown requests", () => {
-	afterEach(() => {
-		rpcIo.outputLines = [];
-		rpcIo.lineHandler = undefined;
-		vi.restoreAllMocks();
-	});
-
-	// #11599: an async ctx.shutdown() while idle must not wait for another stdin command.
 	it("shuts down an idle session when an extension requests shutdown asynchronously", async () => {
 		const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
 		let requestShutdown: (() => void) | undefined;
@@ -560,31 +618,6 @@ describe("RPC extension shutdown requests", () => {
 });
 
 describe("RPC shutdown triggers", () => {
-	// Earlier tests leave RPC instances listening (process.exit never runs). Detach every signal and
-	// stdin "end" listener so emitted triggers reach only this test's instance, then restore them.
-	const signals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
-	let savedSignalListeners: Array<[NodeJS.Signals, NodeJS.SignalsListener[]]> = [];
-	let savedEndListeners: Array<() => void> = [];
-
-	beforeEach(() => {
-		savedSignalListeners = signals.map((signal) => [signal, process.listeners(signal)]);
-		savedEndListeners = process.stdin.listeners("end") as Array<() => void>;
-		for (const signal of signals) process.removeAllListeners(signal);
-		process.stdin.removeAllListeners("end");
-	});
-
-	afterEach(() => {
-		for (const signal of signals) process.removeAllListeners(signal);
-		process.stdin.removeAllListeners("end");
-		for (const [signal, listeners] of savedSignalListeners) {
-			for (const listener of listeners) process.on(signal, listener);
-		}
-		for (const listener of savedEndListeners) process.stdin.on("end", listener);
-		rpcIo.outputLines = [];
-		rpcIo.lineHandler = undefined;
-		vi.restoreAllMocks();
-	});
-
 	async function startWithSlowDispose() {
 		const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
 		vi.spyOn(process.stdin, "pause").mockImplementation(() => process.stdin);

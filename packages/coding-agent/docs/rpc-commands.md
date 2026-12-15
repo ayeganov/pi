@@ -4,6 +4,35 @@ This reference lists commands accepted on stdin in [RPC mode](rpc.md). Each comm
 
 ## Prompting
 
+### submit_input
+
+Use this command for delivery receipts. Give each submission a unique nonempty string `id`. The same ID follows the input through hooks, queuing and its native start. Literal text does not dispatch slash commands or expand templates. `whenBusy` must be `"reject"`, `"steer"` or `"followUp"`. Reject mode also checks for preflight and queued inputs. Optional `requireExactInput` rejects a hook's text changes or added images before dispatch.
+
+```json
+{"type":"submit_input","id":"a","message":"Hello","whenBusy":"followUp"}
+{"type":"response","command":"submit_input","id":"a","success":true,"data":{"status":"started","text":"Hello"}}
+```
+
+Only a native user message start yields `started`. The receipt carries the text after hooks. A queued submission waits for its own start or a definitive outcome. Continue reading events and handling UI requests while waiting.
+
+| Status | Meaning |
+| --- | --- |
+| `started` | The user message started. [Response events](json.md) report the model outcome. |
+| `handled` | A hook consumed the input. |
+| `cancelled` | Withdrawn, cleared, stranded during preparation or retired with its session. |
+| `rejected` | See `reason` for `busy`, `no_model`, `auth`, `transformed`, `retired` or `failed`. |
+
+A malformed command or duplicate live ID returns `success: false`. A transport disconnect leaves delivery unknown. Do not replay automatically.
+
+### cancel_input
+
+```json
+{"type":"cancel_input","id":"cancel-b","inputId":"b"}
+{"type":"response","command":"cancel_input","id":"cancel-b","success":true,"data":{"status":"cancelled"}}
+```
+
+The status is `cancelled` if preflight or a queued input was withdrawn, `too_late` after native selection or during the response, or `not_found` if the session has no live record. Only `cancelled` proves withdrawal. The original command still receives its own receipt.
+
 ### prompt
 
 Send a user prompt to the agent. The command response is emitted after the prompt is accepted, queued, or handled. Events continue streaming asynchronously after acceptance.

@@ -63,7 +63,9 @@ A turn is one assistant response plus any tool calls and tool results produced b
 
 | Event | Fields | Meaning |
 |---|---|---|
-| `message_start` | `message` | A message started. |
+| `message_start` | `message`, optional `inputId` and `responseId` | Submitted user messages carry correlation metadata. |
+| `response_end` | `responseId`, `inputIds`, `hasUntrackedInput`, `status`, optional `errorMessage` | One `completed`, `error` or `aborted` outcome per response with tracked inputs. Tool continuations and automatic retries retain contributors. A new follow-up after completion has its own response. |
+| `session_transition` | `transitionId`, `state` | See [replacement lifecycle](extensions.md#session_transition). |
 | `message_update` | `usage`, `assistantMessageEvent` | An assistant message emitted a content-block update. |
 | `message_end` | `message` | A message completed. This is the authoritative final message. |
 
@@ -118,7 +120,7 @@ Use `toolCallId` to correlate the lifecycle. `partialResult` is the latest parti
 
 | Event | Fields | Meaning |
 |---|---|---|
-| `queue_update` | `steering`, `followUp` | The pending steering or follow-up queue changed. Both fields contain the complete current queue. |
+| `queue_update` | `steering`, `followUp` | The pending steering or follow-up queue changed. Both fields contain the complete current queue. Optional parallel arrays `steeringIds` and `followUpIds` identify submissions, with `null` for untracked inputs. An omitted array means the lane contains no tracked submissions. |
 | `entry_appended` | `entry` | An extension appended a custom session entry through `pi.appendEntry()`. |
 | `session_info_changed` | `name` | The session display name changed. An absent `name` means it was cleared. |
 | `thinking_level_changed` | `level` | The active thinking level changed. |

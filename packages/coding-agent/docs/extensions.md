@@ -493,6 +493,10 @@ pi.on("session_info_changed", async (event, ctx) => {
 });
 ```
 
+#### session_transition
+
+A native replacement or reload emits `pending` before cancellable hooks. Use `transitionId` to pair it with `cancelled` on veto, `failed` on an error or `completed` on success. The terminal event goes to the active runner. After teardown, a failed replacement may leave no runner. Keep delivery paused until a live session takes over. A timeout alone says nothing about the destination.
+
 #### session_before_switch
 
 Fired before starting a new session (`/new`) or switching sessions (`/resume`).
@@ -1647,6 +1651,22 @@ pi.sendMessage({
   - `"nextTurn"` - Queued for next user prompt. Does not interrupt or trigger anything.
 - `triggerTurn: true` - If agent is idle, trigger an LLM response immediately. Only applies to `"steer"` and `"followUp"` modes (ignored for `"nextTurn"`). Without it, an idle session stores the message without starting a turn.
 - `triggerTurn: false` while streaming - The message is not steered or queued as a follow-up; it is appended after the current turn ends.
+
+### pi.submitUserMessage(text, options)
+
+Submit literal user text with a receipt. Set `whenBusy` to `"steer"`, `"followUp"` or `"reject"`. The last option also refuses an earlier input still in preflight. Set `requireExactInput: true` to refuse changes to text or added images. Input hooks still run. Commands and templates stay literal.
+
+```typescript
+const submission = pi.submitUserMessage(text, { whenBusy: "followUp" });
+void submission.result.then(result => {
+  if (result.status === "started") recordDelivery(submission.inputId, result.text);
+  else recordNonDelivery(submission.inputId, result);
+});
+```
+
+Observe the promise outside the handler. Awaiting a queued start in a hook that must return for delivery to proceed would deadlock. The [receipt and cancellation states](rpc-commands.md#submit_input) are shared with RPC. Call `submission.cancel()` to withdraw an input before native selection. A queued input can outlive an aborted run. Clearing its queue, reloading or retiring the session cancels it.
+
+The `input` and user `before_agent_start` hooks receive the submission's `inputId` and an abort signal. Honor `signal` when doing asynchronous work. User `message_start` includes the ID as event metadata. [Response events](json.md) group contributors through tools and retries. Neither ID enters the transcript.
 
 ### pi.sendUserMessage(content, options?)
 
