@@ -123,6 +123,42 @@ describe("AgentSessionRuntime characterization", () => {
 		return { runtime, faux, tempDir };
 	}
 
+	it.each(["prompt", "steer", "followUp"] as const)("rejects suspended %s after replacement", async (method) => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { runtime, faux } = await createRuntimeForTest((pi) => {
+			pi.on("input", async () => {
+				entered.resolve();
+				await release.promise;
+				return { action: "continue" };
+			});
+		});
+		let calls = 0;
+		faux.setResponses([
+			() => {
+				calls++;
+				return fauxAssistantMessage("late");
+			},
+		]);
+		const previous = runtime.session;
+		const pending = previous[method]("late input");
+		const result = Promise.allSettled([pending]);
+		await entered.promise;
+		try {
+			const replacement = await runtime.newSession();
+			expect(replacement.cancelled).toBe(false);
+			expect(runtime.session).not.toBe(previous);
+		} finally {
+			release.resolve();
+		}
+		const [outcome] = await result;
+		expect({ calls, queued: previous.agent.hasQueuedMessages(), status: outcome.status }).toStrictEqual({
+			calls: 0,
+			queued: false,
+			status: "rejected",
+		});
+	});
+
 	it("persists message_end assistant replacements to the session manager", async () => {
 		const { runtime } = await createRuntimeForTest((pi: ExtensionAPI) => {
 			pi.on("message_end", (event) => {

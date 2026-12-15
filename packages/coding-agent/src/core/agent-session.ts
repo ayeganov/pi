@@ -441,16 +441,13 @@ export class AgentSession {
 	private _eventListeners: AgentSessionEventListener[] = [];
 	private _isAgentRunActive = false;
 	private _promptPreflightCount = 0;
+	private _retired = false;
 	private _agentRunAbortRequested = false;
 	private _idleWaitPromise: Promise<void> | undefined;
 	private _resolveIdleWait: (() => void) | undefined;
 
-	/** Tracks pending steering messages for UI display. Removed when delivered. */
-	private _steeringMessages: string[] = [];
-	/** Tracks pending follow-up messages for UI display. Removed when delivered. */
-	private _followUpMessages: string[] = [];
-	/** Queued user messages whose images are normalized when they are delivered. */
-	private _queuedMessagesWithImages = new WeakSet<AgentMessage>();
+	/** Identify session submissions at delivery even when an unrelated prompt has identical text. */
+	private _queuedUserMessages = new WeakSet<AgentMessage>();
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	private _pendingNextTurnMessages: CustomMessage[] = [];
 	/** Context-only custom messages queued during a run, flushed once the current turn's tool results are in. */
@@ -1130,11 +1127,21 @@ export class AgentSession {
 		}
 	}
 
+	private _queuedUsers(lane: "steer" | "followUp"): UserMessage[] {
+		return this.agent
+			.getQueuedMessages(lane)
+			.filter((message): message is UserMessage => message.role === "user" && this._queuedUserMessages.has(message));
+	}
+
+	private _queuedTexts(lane: "steer" | "followUp"): string[] {
+		return this._queuedUsers(lane).map((message) => contentText(message.content, ""));
+	}
+
 	private _emitQueueUpdate(): void {
 		this._emit({
 			type: "queue_update",
-			steering: [...this._steeringMessages],
-			followUp: [...this._followUpMessages],
+			steering: this._queuedTexts("steer"),
+			followUp: this._queuedTexts("followUp"),
 		});
 	}
 
@@ -1205,29 +1212,15 @@ export class AgentSession {
 				this._nestedToolCalls.clear();
 			}
 		}
-		// When a user message starts, check if it's from either queue and remove it BEFORE emitting
-		// This ensures the UI sees the updated queue state
 		if (event.type === "message_start" && event.message.role === "user") {
 			this._overflowRecoveryAttempted = false;
-			const messageText = contentText(event.message.content, "");
-			// Check steering queue first
-			const steeringIndex = this._steeringMessages.indexOf(messageText);
-			if (steeringIndex !== -1) {
-				this._steeringMessages.splice(steeringIndex, 1);
+			if (this._queuedUserMessages.delete(event.message)) {
 				this._emitQueueUpdate();
-			} else {
-				// Check follow-up queue
-				const followUpIndex = this._followUpMessages.indexOf(messageText);
-				if (followUpIndex !== -1) {
-					this._followUpMessages.splice(followUpIndex, 1);
-					this._emitQueueUpdate();
+				// Normalize queued images at delivery using the current model's limits (#11738).
+				const content = event.message.content;
+				if (Array.isArray(content) && content.some((block) => block.type === "image")) {
+					await this._normalizeQueuedMessageImages(event.message);
 				}
-			}
-			// Normalize queued images at delivery, before events and persistence see the message,
-			// so they get the same resize as idle prompts with the current model's limits (#11738).
-			if (this._queuedMessagesWithImages.has(event.message)) {
-				this._queuedMessagesWithImages.delete(event.message);
-				await this._normalizeQueuedMessageImages(event.message);
 			}
 		}
 
@@ -1502,6 +1495,7 @@ export class AgentSession {
 	 * Call this when completely done with the session.
 	 */
 	dispose(): void {
+		this._retired = true;
 		try {
 			this.abortRetry();
 			this.abortCompaction();
@@ -2169,6 +2163,16 @@ export class AgentSession {
 		}
 	}
 
+	/** Stop pending input hooks from committing after session teardown begins. */
+	retire(): Promise<void> {
+		this._retired = true;
+		return this.abort();
+	}
+
+	private _assertAcceptingInput(): void {
+		if (this._retired) throw new Error("Session retired before input was accepted");
+	}
+
 	private async _runInputHandlers(
 		text: string,
 		images: ImageContent[] | undefined,
@@ -2180,6 +2184,7 @@ export class AgentSession {
 		}
 
 		const inputResult = await this._extensionRunner.emitInput(text, images, source, streamingBehavior);
+		this._assertAcceptingInput();
 		if (inputResult.action === "handled") {
 			return undefined;
 		}
@@ -2222,6 +2227,7 @@ export class AgentSession {
 	 * @throws Error if no model selected or no API key available (when not streaming)
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
+		this._assertAcceptingInput();
 		if (this._isEmittingAgentSettled) {
 			this._deferredSettledActions.push(async () => await this.prompt(text, options));
 			return;
@@ -2237,6 +2243,7 @@ export class AgentSession {
 				preflightResult?.("handled");
 				return;
 			}
+			this._assertAcceptingInput();
 		}
 
 		if (this._compactionAbortController !== undefined || this._branchSummaryAbortController !== undefined) {
@@ -2251,13 +2258,15 @@ export class AgentSession {
 		let prepared: { text: string; images: ImageContent[] | undefined } | undefined;
 		try {
 			prepared = await this._preparePrompt(text, options);
+			this._assertAcceptingInput();
 			if (!prepared) return;
 			// A prompt sent while a run streams is queued into it, without requiring a model and auth.
 			if (this.isStreaming) {
-				await this._queuePrompt(prepared.text, prepared.images, options);
+				this._queuePrompt(prepared.text, prepared.images, options);
 				return;
 			}
 			await this._validateModelAndAuth();
+			this._assertAcceptingInput();
 		} finally {
 			this._promptPreflightCount--;
 		}
@@ -2266,7 +2275,7 @@ export class AgentSession {
 		// agent.prompt() after before_agent_start ran and nextTurn messages were consumed. No await
 		// separates this check from _startRun marking the run active, so only one prompt can start.
 		if (this.isStreaming) {
-			await this._queuePrompt(prepared.text, prepared.images, options);
+			this._queuePrompt(prepared.text, prepared.images, options);
 			return;
 		}
 		await this._startRun({ messageType: "user", prompt: prepared.text, images: prepared.images }, () =>
@@ -2331,21 +2340,13 @@ export class AgentSession {
 	}
 
 	/** Queue an expanded prompt into the active run by its streamingBehavior; throws without one. */
-	private async _queuePrompt(
-		text: string,
-		images: ImageContent[] | undefined,
-		options: PromptOptions | undefined,
-	): Promise<void> {
+	private _queuePrompt(text: string, images: ImageContent[] | undefined, options: PromptOptions | undefined): void {
 		if (!options?.streamingBehavior) {
 			throw new Error(
 				"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
 			);
 		}
-		if (options.streamingBehavior === "followUp") {
-			await this._queueFollowUp(text, images);
-		} else {
-			await this._queueSteer(text, images);
-		}
+		this._enqueueUserMessage(options.streamingBehavior, text, images);
 		options.preflightResult?.("queued");
 	}
 
@@ -2415,6 +2416,7 @@ export class AgentSession {
 		behavior: "steer" | "followUp",
 		source: InputSource,
 	): Promise<QueuedInputDisposition> {
+		this._assertAcceptingInput();
 		if (text.startsWith("/")) {
 			this._throwIfExtensionCommand(text);
 		}
@@ -2430,11 +2432,7 @@ export class AgentSession {
 		let expandedText = this._expandSkillCommand(processedInput.text);
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
-		if (behavior === "steer") {
-			await this._queueSteer(expandedText, processedInput.images);
-		} else {
-			await this._queueFollowUp(expandedText, processedInput.images);
-		}
+		this._enqueueUserMessage(behavior, expandedText, processedInput.images);
 		return "queued";
 	}
 
@@ -2471,34 +2469,15 @@ export class AgentSession {
 		return this._queueUserInput(text, images, "followUp", options?.source ?? "interactive");
 	}
 
-	/**
-	 * Internal: Queue a steering message (already expanded, no extension command check).
-	 */
-	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
-		this._steeringMessages.push(text);
-		this._emitQueueUpdate();
+	private _enqueueUserMessage(lane: "steer" | "followUp", text: string, images?: ImageContent[]): void {
+		this._assertAcceptingInput();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
-		if (images) {
-			content.push(...images);
-		}
-		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
-		if (images?.length) this._queuedMessagesWithImages.add(message);
-		this.agent.steer(message);
-	}
-
-	/**
-	 * Internal: Queue a follow-up message (already expanded, no extension command check).
-	 */
-	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
-		this._followUpMessages.push(text);
+		if (images) content.push(...images);
+		const message: UserMessage = { role: "user", content, timestamp: Date.now() };
+		this._queuedUserMessages.add(message);
+		if (lane === "followUp") this.agent.followUp(message);
+		else this.agent.steer(message);
 		this._emitQueueUpdate();
-		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
-		if (images) {
-			content.push(...images);
-		}
-		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
-		if (images?.length) this._queuedMessagesWithImages.add(message);
-		this.agent.followUp(message);
 	}
 
 	/** Replace a queued user message's images in place with normalized ones, appending hints to its text. */
@@ -2548,6 +2527,7 @@ export class AgentSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): Promise<void> {
+		this._assertAcceptingInput();
 		const appMessage = {
 			role: "custom" as const,
 			customType: message.customType,
@@ -2654,10 +2634,8 @@ export class AgentSession {
 	 * @returns Object with steering and followUp arrays
 	 */
 	clearQueue(): { steering: string[]; followUp: string[] } {
-		const steering = [...this._steeringMessages];
-		const followUp = [...this._followUpMessages];
-		this._steeringMessages = [];
-		this._followUpMessages = [];
+		const steering = this._queuedTexts("steer");
+		const followUp = this._queuedTexts("followUp");
 		this.agent.clearAllQueues();
 		this._emitQueueUpdate();
 		return { steering, followUp };
@@ -2665,17 +2643,17 @@ export class AgentSession {
 
 	/** Number of pending messages (includes both steering and follow-up) */
 	get pendingMessageCount(): number {
-		return this._steeringMessages.length + this._followUpMessages.length;
+		return this._queuedUsers("steer").length + this._queuedUsers("followUp").length;
 	}
 
 	/** Get pending steering messages (read-only) */
 	getSteeringMessages(): readonly string[] {
-		return this._steeringMessages;
+		return this._queuedTexts("steer");
 	}
 
 	/** Get pending follow-up messages (read-only) */
 	getFollowUpMessages(): readonly string[] {
-		return this._followUpMessages;
+		return this._queuedTexts("followUp");
 	}
 
 	get resourceLoader(): ResourceLoader {

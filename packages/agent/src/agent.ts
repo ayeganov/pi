@@ -162,6 +162,10 @@ class PendingMessageQueue {
 		return this.messages.length > 0;
 	}
 
+	snapshot(): readonly AgentMessage[] {
+		return this.messages.slice();
+	}
+
 	peek(): AgentMessage[] {
 		if (this.mode === "all") return this.messages.slice();
 		const first = this.messages[0];
@@ -333,6 +337,12 @@ export class Agent {
 	/** Returns true when either queue still contains pending messages. */
 	hasQueuedMessages(): boolean {
 		return this.steeringQueue.hasItems() || this.followUpQueue.hasItems();
+	}
+
+	/** Return all messages still removable from a lane, regardless of its delivery mode. */
+	getQueuedMessages(lane: "steer" | "followUp"): readonly AgentMessage[] {
+		if (lane === "steer") return this.steeringQueue.snapshot();
+		return this.followUpQueue.snapshot();
 	}
 
 	/** Preview the messages selected for the next turn without consuming them. */

@@ -70,6 +70,73 @@ describe("AgentSession queue characterization", () => {
 		}
 	});
 
+	it.each(["steer", "followUp"] as const)("keeps an equal %s queued when the initial input starts", async (lane) => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("before_agent_start", async () => {
+						entered.resolve();
+						await release.promise;
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("done")]);
+		const session = harness.session;
+		let observed: { actual: boolean; visible: number; removed: string[] } | undefined;
+		session.subscribe((event) => {
+			if (event.type !== "message_start" || event.message.role !== "user" || observed) return;
+			const actual = session.agent.hasQueuedMessages();
+			const visible = session.pendingMessageCount;
+			const cleared = session.clearQueue();
+			let removed = cleared.followUp;
+			if (lane === "steer") removed = cleared.steering;
+			observed = { actual, visible, removed };
+		});
+		const running = session.prompt("same", { source: "rpc" });
+		await entered.promise;
+		try {
+			await session.prompt("same", { source: "rpc", streamingBehavior: lane });
+		} finally {
+			release.resolve();
+		}
+		await running;
+		expect(observed).toStrictEqual({ actual: true, visible: 1, removed: ["same"] });
+		expect(getUserTexts(harness)).toStrictEqual(["same"]);
+	});
+
+	it.each(["steer", "followUp"] as const)("does not report a selected %s as cleared", async (lane) => {
+		const { harness, waitForToolStart, promptPromise, releaseToolExecution } = await createWaitingHarness();
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+			fauxAssistantMessage("followed up"),
+		]);
+		const session = harness.session;
+		let removed: string[] | undefined;
+		await waitForToolStart;
+		try {
+			await session.prompt("selected", { source: "rpc", streamingBehavior: lane });
+			session.subscribe((event) => {
+				if (event.type !== "turn_start" || session.agent.hasQueuedMessages() || removed) return;
+				const cleared = session.clearQueue();
+				removed = cleared.followUp;
+				if (lane === "steer") removed = cleared.steering;
+			});
+		} finally {
+			releaseToolExecution();
+		}
+		await promptPromise;
+		expect({ removed, delivered: getUserTexts(harness) }).toStrictEqual({
+			removed: [],
+			delivered: ["start", "selected"],
+		});
+	});
+
 	it("dispatches extension commands immediately when prompted while idle", async () => {
 		const commandRuns: string[] = [];
 		const harness = await createHarness({
