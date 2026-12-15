@@ -47,6 +47,18 @@ Session events generally have no command ID because they describe session activi
 
 An `extension_ui_response` uses the ID supplied by its `extension_ui_request`. It does not produce a normal command response.
 
+## Session capabilities
+
+Before submitting work, check `get_state` → `data.capabilities` or the extension factory's `pi.capabilities`. Both expose the same list of strings. Check for each required name, ignore extra names and treat an absent list as no declared guarantees. A version string alone cannot distinguish builds with different session behavior.
+
+| Name | Guarantee |
+|---|---|
+| `inputReceipts` | [`submit_input`](rpc-commands.md#submit_input) and [`submitUserMessage`](extensions.md#pisubmitusermessagetext-options) track literal text by ID to native start or definitive non-delivery, with an explicit busy policy. |
+| `cancelInput` | [`cancel_input`](rpc-commands.md#cancel_input) or the submission's `cancel()` withdraws a specific input before selection. |
+| `exactInput` | `requireExactInput` rejects rewritten text and added attachments before dispatch. |
+| `responseEnd` | [`response_end`](json.md) identifies contributing inputs and untracked participation after retries. |
+| `sessionTransition` | [`session_transition`](extensions.md#session_transition) identifies a pending replacement and its outcome. |
+
 ## Framing
 
 RPC uses strict JSONL framing. Write one complete JSON object per record and terminate it with LF (`\n`). Read stdout as a byte or UTF-8 stream and split records only on LF. Strip an optional preceding carriage return to accept CRLF input.

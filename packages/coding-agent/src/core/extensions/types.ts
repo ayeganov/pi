@@ -1682,6 +1682,9 @@ export type ExtensionHandler<E, R = undefined> = (event: E, ctx: ExtensionContex
  * ExtensionAPI passed to extension factory functions.
  */
 export interface ExtensionAPI {
+	/** Supported session guarantees. See docs/rpc.md#session-capabilities. */
+	readonly capabilities: readonly string[];
+
 	// =========================================================================
 	// Event Subscription
 	// =========================================================================

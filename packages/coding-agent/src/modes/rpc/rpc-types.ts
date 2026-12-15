@@ -97,6 +97,8 @@ export interface RpcSlashCommand {
 // ============================================================================
 
 export interface RpcSessionState {
+	/** Supported session guarantees. See docs/rpc.md#session-capabilities. */
+	readonly capabilities: readonly string[];
 	model?: Model<any>;
 	thinkingLevel: ThinkingLevel;
 	isStreaming: boolean;

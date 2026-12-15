@@ -16,6 +16,7 @@ import { canonicalizePath, pathsEqual, resolvePath } from "../../utils/paths.ts"
 import { createEventBus, type EventBus } from "../event-bus.ts";
 import type { ExecOptions } from "../exec.ts";
 import { execCommand } from "../exec.ts";
+import { SESSION_CAPABILITIES } from "../input-submissions.ts";
 import { type McpServerConfig, McpServerRegistry, validateMcpServerConfig } from "../mcp-servers.ts";
 import { readPiManifest } from "../pi-manifest.ts";
 import {
@@ -290,6 +291,8 @@ function createExtensionAPI(
 	};
 
 	const api = {
+		capabilities: SESSION_CAPABILITIES,
+
 		// Registration methods - write to extension
 		on(event: string, handler: HandlerFn): () => void {
 			assertActive();

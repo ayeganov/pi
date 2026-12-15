@@ -19,6 +19,7 @@ import type {
 	ExtensionWidgetOptions,
 	WorkingIndicatorOptions,
 } from "../../core/extensions/index.ts";
+import { SESSION_CAPABILITIES } from "../../core/input-submissions.ts";
 import {
 	flushRawStdout,
 	takeOverStdout,
@@ -495,6 +496,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 			case "get_state": {
 				const state: RpcSessionState = {
+					capabilities: SESSION_CAPABILITIES,
 					model: session.model,
 					thinkingLevel: session.thinkingLevel,
 					isStreaming: session.isStreaming,

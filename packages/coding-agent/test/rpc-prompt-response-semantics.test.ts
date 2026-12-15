@@ -207,6 +207,37 @@ afterEach(() => {
 });
 
 describe("RPC prompt response semantics", () => {
+	it("exposes the same delivery guarantees to extensions and RPC clients before the first input", async () => {
+		let capabilities: readonly string[] | undefined;
+		const { lineHandler, cleanup } = await startRpcMode({
+			withAuth: false,
+			responseDelayMs: 0,
+			extensionsResult: await createTestExtensionsResult([
+				(pi) => {
+					capabilities = pi.capabilities;
+				},
+			]),
+		});
+		try {
+			expect(capabilities).toEqual(
+				expect.arrayContaining(["inputReceipts", "cancelInput", "exactInput", "responseEnd", "sessionTransition"]),
+			);
+			lineHandler(JSON.stringify({ type: "get_state", id: "startup" }));
+			await vi.waitFor(() =>
+				expect(parseOutputLines(rpcIo.outputLines)).toContainEqual(
+					expect.objectContaining({
+						id: "startup",
+						command: "get_state",
+						success: true,
+						data: expect.objectContaining({ capabilities }),
+					}),
+				),
+			);
+		} finally {
+			await cleanup();
+		}
+	});
+
 	it("correlates input through hooks and lets cancellation overtake an unresolved RPC submission", async () => {
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();

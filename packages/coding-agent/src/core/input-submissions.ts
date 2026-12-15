@@ -3,6 +3,15 @@ import { randomUUID } from "node:crypto";
 import type { Agent, AgentMessage } from "@earendil-works/pi-agent-core";
 import { contentText, type UserMessage } from "@earendil-works/pi-ai";
 
+/** Session guarantees shared by the extension API and RPC get_state. */
+export const SESSION_CAPABILITIES = Object.freeze([
+	"inputReceipts",
+	"cancelInput",
+	"exactInput",
+	"responseEnd",
+	"sessionTransition",
+]);
+
 export interface SubmitInputOptions {
 	whenBusy: "reject" | "steer" | "followUp";
 	/** Reject changed text or added attachments before the agent can see them. */
