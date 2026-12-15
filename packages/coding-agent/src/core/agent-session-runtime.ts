@@ -203,6 +203,7 @@ export class AgentSessionRuntime {
 
 	private apply(result: CreateAgentSessionRuntimeResult): void {
 		const previousModelRuntime = this._services.modelRuntime;
+		result.session.inheritTransition(this._session);
 		this._session = result.session;
 		this._services = result.services;
 		this._diagnostics = result.diagnostics;

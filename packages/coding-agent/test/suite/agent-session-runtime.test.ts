@@ -178,6 +178,31 @@ describe("AgentSessionRuntime characterization", () => {
 		expect(queues).toEqual([["previous session"], []]);
 	});
 
+	it("keeps admission and nested replacements closed until rebind finishes", async () => {
+		const { runtime, faux } = await createRuntimeForTest(() => {});
+		const bound = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		runtime.setRebindSession(async (session) => {
+			await session.bindExtensions({});
+			bound.resolve();
+			await release.promise;
+		});
+		const replacing = runtime.newSession();
+		await bound.promise;
+		const replacement = runtime.session;
+		try {
+			const input = replacement.submitUserMessage("during rebind", { whenBusy: "steer" });
+			expect(await input.result).toEqual({ status: "rejected", reason: "busy" });
+			await expect(runtime.fork("missing")).rejects.toThrow("Session transition already in progress");
+		} finally {
+			release.resolve();
+			await replacing;
+		}
+		expect(runtime.session).toBe(replacement);
+		expect(faux.state.callCount).toBe(0);
+		await expect(runtime.fork("missing")).rejects.toThrow("Invalid entry ID");
+	});
+
 	it("keeps retired sessions closed if building a replacement fails", async () => {
 		const { runtime, faux } = await createRuntimeForTest(() => {});
 		const failed = new AgentSessionRuntime(runtime.session, runtime.services, async () => {

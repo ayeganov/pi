@@ -2243,6 +2243,11 @@ export class AgentSession {
 		return transitionId;
 	}
 
+	/** Rebinding may yield to other commands before this replacement is ready. */
+	inheritTransition(previous: AgentSession): void {
+		this._transitionId = previous._transitionId;
+	}
+
 	async finishTransition(
 		transitionId: string,
 		state: Exclude<SessionTransitionEvent["state"], "pending">,

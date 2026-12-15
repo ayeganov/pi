@@ -495,7 +495,7 @@ pi.on("session_info_changed", async (event, ctx) => {
 
 #### session_transition
 
-A native replacement or reload emits `pending` before cancellable hooks. Use `transitionId` to pair it with `cancelled` on veto, `failed` on an error or `completed` on success. The active session publishes its current queues before the terminal event. After teardown, a failed replacement may leave no runner. Keep delivery paused until a live session takes over. A timeout alone says nothing about the destination.
+A native replacement or reload emits `pending` before cancellable hooks. Use `transitionId` to pair it with `cancelled` on veto, `failed` on an error or `completed` on success. While replacement is pending, including during the new session’s startup hooks, tracked submissions report `busy` and overlapping replacements are refused. The active session publishes its current queues before the terminal event. After teardown, a failed replacement may leave no runner. Keep delivery paused until a live session takes over. A timeout alone says nothing about the destination.
 
 #### session_before_switch
 
