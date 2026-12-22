@@ -1,7 +1,36 @@
+import { Console } from "node:console";
+
+// The console methods that print, plus the counters, groups and timers whose
+// output they print, so that state stays on one console.
+const consoleMethodNames = [
+	"assert",
+	"clear",
+	"count",
+	"countReset",
+	"debug",
+	"dir",
+	"dirxml",
+	"error",
+	"group",
+	"groupCollapsed",
+	"groupEnd",
+	"info",
+	"log",
+	"table",
+	"time",
+	"timeEnd",
+	"timeLog",
+	"trace",
+	"warn",
+] as const satisfies readonly (keyof Console)[];
+
+type ConsoleMethods = Pick<Console, (typeof consoleMethodNames)[number]>;
+
 interface StdoutTakeoverState {
 	rawStdoutWrite: (chunk: string, callback?: (error?: Error | null) => void) => boolean;
 	rawStderrWrite: (chunk: string, callback?: (error?: Error | null) => void) => boolean;
 	originalStdoutWrite: typeof process.stdout.write;
+	originalConsoleMethods: ConsoleMethods;
 }
 
 let stdoutTakeoverState: StdoutTakeoverState | undefined;
@@ -50,6 +79,7 @@ export function takeOverStdout(): void {
 	const rawStdoutWrite = process.stdout.write.bind(process.stdout) as StdoutTakeoverState["rawStdoutWrite"];
 	const rawStderrWrite = process.stderr.write.bind(process.stderr) as StdoutTakeoverState["rawStderrWrite"];
 	const originalStdoutWrite = process.stdout.write;
+	const originalConsoleMethods: ConsoleMethods = { ...console };
 
 	process.stdout.write = ((
 		chunk: string | Uint8Array,
@@ -61,12 +91,22 @@ export function takeOverStdout(): void {
 		}
 		return rawStderrWrite(String(chunk), callback);
 	}) as typeof process.stdout.write;
+	// Bun's console writes to fd 1 itself instead of calling process.stdout.write,
+	// so without this an extension's console.log lands in the JSON and RPC streams.
+	setConsoleMethods(new Console({ stdout: process.stderr, stderr: process.stderr }));
 
 	stdoutTakeoverState = {
 		rawStdoutWrite,
 		rawStderrWrite,
 		originalStdoutWrite,
+		originalConsoleMethods,
 	};
+}
+
+function setConsoleMethods(methods: ConsoleMethods): void {
+	for (const name of consoleMethodNames) {
+		Object.assign(console, { [name]: methods[name] });
+	}
 }
 
 export function restoreStdout(): void {
@@ -75,6 +115,7 @@ export function restoreStdout(): void {
 	}
 
 	process.stdout.write = stdoutTakeoverState.originalStdoutWrite;
+	setConsoleMethods(stdoutTakeoverState.originalConsoleMethods);
 	stdoutTakeoverState = undefined;
 }
 
